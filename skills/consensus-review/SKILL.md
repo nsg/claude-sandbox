@@ -1,6 +1,6 @@
 ---
 name: consensus-review
-description: Cross-vendor code critique. Anthropic models (Opus critic by default, Fable for judging and the hardest targets, Sonnet legwork) and OpenAI Codex (GPT-6.1-Sol) each independently review the codebase, then debate each other's findings over several rounds to reach a consensus on real issues and good design. Use when the user asks for a consensus review, cross-model critique, or "get a second opinion from Codex".
+description: Cross-vendor code critique. Anthropic models (Opus critic by default, Fable for judging and the hardest targets, Sonnet legwork) and OpenAI Codex (GPT-6.2-Sol) each independently review the codebase, then debate each other's findings over several rounds to reach a consensus on real issues and good design. Use when the user asks for a consensus review, cross-model critique, or "get a second opinion from Codex".
 ---
 
 # Consensus Review
@@ -10,7 +10,7 @@ Two independent model families review the same codebase, then argue until they a
 ## Roles
 
 - **Anthropic side**: **Opus is the default critic** — it is a strong reviewer at a fraction of Fable's cost, and most review targets don't need more. Escalate the critic to Fable only when the target genuinely demands the extra depth: subtle concurrency/cancellation semantics, security-sensitive logic, architecture-level judgment calls, or a prior Opus pass that missed things. Sonnet may do cheap mechanical legwork (inventories, grep sweeps, metrics) feeding the critic.
-- **OpenAI side**: GPT-6.1-Sol at `high` reasoning.
+- **OpenAI side**: GPT-6.2-Sol at `high` reasoning.
 
 Keep model and effort choices per run; never write delegation defaults into user configuration. Effort stays at `high` — `xhigh`/`max` burn tokens for very little extra smarts. Reserve Fable for the hardest reviews and final arbitration. Brief each side the way the `delegate` skill describes for its vendor, and say "read-only, edit nothing" in every critic brief.
 

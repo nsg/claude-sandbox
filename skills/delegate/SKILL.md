@@ -11,12 +11,12 @@ Scores 0–10, higher is better
 
 | Model | Pool | Affordability | Taste | Design | Science | Use |
 |---|---|---|---|---|---|---|
-| `gpt-6-astra` high reasoning | OpenAI | 4 | 8 | 8 | 10 | the advanced end only: deep bug and fact hunts through a large codebase; hardest science and correctness; first pick for security work; architecture when the Anthropic buckets are pressed; never volume work |
+| `gpt-6.2-astra` high reasoning | OpenAI | 4 | 8 | 8 | 10 | the advanced end only: deep bug and fact hunts through a large codebase; hardest science and correctness; first pick for security work; architecture when the Anthropic buckets are pressed; never volume work |
 | `fable` | Anthropic | 0 | 10 | 10 | 9 | architecture and design decisions; judging and arbitration; creativity and taste bottlenecks; the best eye for visual design; never volume work |
 | `opus` high effort | Anthropic | 4 | 8 | 9 | 8 | default code writer when the brief leaves decisions open; code where design/structure/idiom is the hard part; critic for Sol's code |
-| `gpt-6.1-sol` high reasoning | OpenAI | 5 | 7 | 7 | 10 | default code writer when the brief is precise; algorithmically hard, correctness-critical code; critic for Opus's code; stands in for Astra when the extra smarts aren't needed |
-| `gpt-6.1-sol` medium reasoning | OpenAI | 6 | 6 | 6 | 8 | smart everyday work |
-| `gpt-6.1-sol` low reasoning | OpenAI | 8 | 5 | 5 | 6 | quick work that still needs some smarts |
+| `gpt-6.2-sol` high reasoning | OpenAI | 5 | 7 | 7 | 10 | default code writer when the brief is precise; algorithmically hard, correctness-critical code; critic for Opus's code; stands in for Astra when the extra smarts aren't needed |
+| `gpt-6.2-sol` medium reasoning | OpenAI | 6 | 6 | 6 | 8 | smart everyday work |
+| `gpt-6.2-sol` low reasoning | OpenAI | 8 | 5 | 5 | 6 | quick work that still needs some smarts |
 | `sonnet` | Anthropic | 5 | 6 | 5 | 7 | Anthropic style at low cost; legwork |
 | `ollama-cloud/kimi-k3` | Ollama | 4 | 4 | 8 | 6 | a design mock-up as an alternative to a Fable or Opus one, when a different viewpoint is wanted — handed to another model to build; a single hard question; expensive on a small pool, never volume work |
 | `haiku` | Anthropic | 9 | 4 | 3 | 5 | simple fast operations at volume: classification, extraction, sweeps |
@@ -70,8 +70,8 @@ option**, and everything generic moves to a roomy pool:
 
 | Pressed pool | Still worth spending it on | Moves elsewhere |
 |---|---|---|
-| OpenAI | `sol` high on algorithmically hard, correctness-critical code (parsers, concurrency, numerics); `gpt-6-astra` on the hardest science, security work, or a deep hunt through a huge codebase; the second vendor of a genuinely high-stakes review | ordinary feature code, refactors, glue, UI, tests → `opus`; legwork → `sonnet` / `haiku`; ordinary reviews → Anthropic only, and say it was single-vendor |
-| Anthropic (or the Fable bucket) | `fable` for judging, taste and inventive architecture; `opus` where the brief leaves real decisions open, or design and idiom are the hard part | code → `sol`, with a brief precise enough to follow to the letter; architecture → `gpt-6-astra`; legwork → `sol` low / `luna` |
+| OpenAI | `sol` high on algorithmically hard, correctness-critical code (parsers, concurrency, numerics); `gpt-6.2-astra` on the hardest science, security work, or a deep hunt through a huge codebase; the second vendor of a genuinely high-stakes review | ordinary feature code, refactors, glue, UI, tests → `opus`; legwork → `sonnet` / `haiku`; ordinary reviews → Anthropic only, and say it was single-vendor |
+| Anthropic (or the Fable bucket) | `fable` for judging, taste and inventive architecture; `opus` where the brief leaves real decisions open, or design and idiom are the hard part | code → `sol`, with a brief precise enough to follow to the letter; architecture → `gpt-6.2-astra`; legwork → `sol` low / `luna` |
 | Ollama | a `kimi-k3` design mock-up, when a viewpoint from outside Fable and Opus is the point | boilerplate → `sol` or `opus` with the rest of the code; bulk non-code work → `sonnet`, `haiku` or `luna` |
 
 Ask "would a roomy pool's model do this nearly as well?" If yes, the pressed
@@ -96,7 +96,7 @@ or ending cleanly.
 
 Propagate this requirement through nested delegation, adapting the provider at
 each edge. For example, an Opus parent is guarded against `anthropic`, while a
-GPT-6.1-Sol child it launches is separately guarded against `openai`; neither
+GPT-6.2-Sol child it launches is separately guarded against `openai`; neither
 needs to reason about the other's buckets. Include permission to reduce or
 defer optional work when necessary, but do not let quota handling silently
 change vendors or expand scope.
@@ -146,7 +146,7 @@ feeding the pieces through one delegate in turn.
 - **The other vendor critiques the code.** Code written by Opus is reviewed by `sol` high, and code written by Sol by `opus`: same-vendor models share blind spots, so a cross-vendor pair fails in uncorrelated ways. Opus + Sol is the pair for code and ordinary reviews; Fable + Astra is the pair for the decisions that matter most, since they disagree in useful ways. When the reviewer's pool is pressed, **Live Headroom** decides whether the review stays cross-vendor — and a single-vendor review is reported as one.
 - **Open-weight models write simple code only, and none of it is committed unchecked.** They are there to save tokens on the two main accounts: boilerplate, scaffolding to fill in, simple code that takes little thought — pick the model from the table. Anything complex or correctness-critical stays with `opus` or `sol`. The pattern that works: an Anthropic or OpenAI model writes a narrow set of instructions and the scaffold, the open-weight model fills it in, and an Anthropic or OpenAI model checks the result and runs the gates before anything is committed. That check is a far cheaper pass than writing the code was, which is where the saving comes from — and skipping it is how worse code gets committed and read for years.
 - **What else the open-weight models are for.** Bulk work on material that is not code: trawling logs, summarising long output, answering research questions, drafting prose. `glm-5.3-flash` for long or high-volume agentic runs and anything with images or video in it, `deepseek-v4.1-flash` when volume and latency dominate, `kimi-k3` for a single hard question or an outside view — sparingly. Route to the `ollama-cloud/*` models the table names; the free `opencode/*` ones only when the user picks them.
-- **Fall back sideways, not downwards.** When the intended pick is unavailable, replace it with the nearest model doing the same kind of work, and say so in one line: architecture off `fable` goes to `gpt-6-astra`, then `opus`; architecture off Astra goes to `fable`, then `opus`, and Astra's digging goes to `sol` at `high`; implementation moves between `opus` and `sol`, whichever pool has room. Complex code never falls through to an open-weight model — write less of it instead.
+- **Fall back sideways, not downwards.** When the intended pick is unavailable, replace it with the nearest model doing the same kind of work, and say so in one line: architecture off `fable` goes to `gpt-6.2-astra`, then `opus`; architecture off Astra goes to `fable`, then `opus`, and Astra's digging goes to `sol` at `high`; implementation moves between `opus` and `sol`, whichever pool has room. Complex code never falls through to an open-weight model — write less of it instead.
 
 ## Effort
 
