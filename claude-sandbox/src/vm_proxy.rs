@@ -2917,17 +2917,19 @@ fn make_metadata_tarball(runtime_dir: &Path) -> Result<PathBuf, String> {
     Err("could not allocate a private image metadata file".to_string())
 }
 
-pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
+fn find_executable(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    env::split_paths(&path).find_map(|directory| {
-        let candidate = directory.join(name);
-        let metadata = fs::metadata(&candidate).ok()?;
-        if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
-            fs::canonicalize(candidate).ok()
-        } else {
-            None
-        }
-    })
+    env::split_paths(&path).find_map(|directory| executable_in(&directory, name))
+}
+
+pub(crate) fn executable_in(directory: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = directory.join(name);
+    let metadata = fs::metadata(&candidate).ok()?;
+    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+        fs::canonicalize(candidate).ok()
+    } else {
+        None
+    }
 }
 
 fn client_config_has_remote(conf_dir: &Path, remote: &str) -> bool {

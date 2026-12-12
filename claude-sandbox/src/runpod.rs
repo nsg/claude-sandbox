@@ -34,6 +34,11 @@ impl Error {
         matches!(self, Error::Api { status: 404, .. })
     }
 
+    /// The request may have taken effect although no answer arrived.
+    pub fn is_unanswered(&self) -> bool {
+        matches!(self, Error::Network(_) | Error::Api { status: 500.., .. })
+    }
+
     pub fn is_forbidden(&self) -> bool {
         matches!(self, Error::Api { status: 403, .. })
     }
@@ -219,8 +224,7 @@ impl Client {
     }
 
     fn fetch<T: for<'de> Deserialize<'de>>(&self, path: &str, field: &str) -> Result<T, Error> {
-        let mut value = self.call(Method::GET, path, None)?;
-        parse(value[field].take())
+        parse(take(self.call(Method::GET, path, None)?, field))
     }
 
     pub fn pods(&self) -> Result<Vec<Pod>, Error> {
@@ -235,13 +239,12 @@ impl Client {
                 Some(cursor) => format!("/pods?cursor={}", percent_encode(cursor)),
                 None => "/pods".to_string(),
             };
-            let mut value = self.call(Method::GET, &path, None)?;
-            pods.extend(parse::<Vec<Value>>(value["pods"].take())?);
-            let next = value["pagination"]["nextCursor"]
-                .as_str()
-                .map(str::to_string);
-            if value["pagination"]["hasNextPage"] != json!(true) || next.is_none() || next == cursor
-            {
+            let value = self.call(Method::GET, &path, None)?;
+            let page = &value["pagination"];
+            let next = page["nextCursor"].as_str().map(str::to_string);
+            let more = page["hasNextPage"] == json!(true) && next.is_some() && next != cursor;
+            pods.extend(parse::<Vec<Value>>(take(value, "pods"))?);
+            if !more {
                 return Ok(pods);
             }
             cursor = next;
@@ -301,6 +304,11 @@ impl Client {
             Ok(_) => Ok(true),
         }
     }
+}
+
+/// The field of an answer, or null when the answer has another shape.
+fn take(mut value: Value, field: &str) -> Value {
+    value.get_mut(field).map(Value::take).unwrap_or_default()
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, Error> {

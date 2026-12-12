@@ -79,10 +79,10 @@ Enter and Ctrl-D:
 <li>Run <code>pod status</code> in a sandbox launched with <code>--pod</code>. It checks the key and its
 permissions and prints the limits in force.</li>
 </ol>
-<p>Launch from a project directory, not from one that contains <code>~/.claude-sandbox</code>, such as your
-home directory: the bridge refuses to work when the workspace would expose the key. The host needs
-the OpenSSH client. A missing or incomplete setup never stops the sandbox from starting, and a key
-added later is picked up without a relaunch.</p>
+<p>Launch from a project directory. <code>--pod</code> refuses to start when the workspace or a
+<code>--volume</code> would show the key to the agent, as your home directory does. The host needs the OpenSSH
+client. A missing key or client never stops the sandbox from starting, and a key added later is picked up without a
+relaunch.</p>
 <p>Your Runpod balance is the last line of defence. Keep it small and leave automatic top-up off,
 and no mistake can cost more than what is on the account. Use a personal or team account: Runpod
 does not allow per-pod SSH keys on organization accounts, so pods there never accept a login.</p>

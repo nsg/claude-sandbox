@@ -1746,6 +1746,18 @@ fn run_container(
             eprintln!("Error: {error}");
             std::process::exit(2);
         });
+    if pod_limits.is_some() {
+        let mounts = extra_mounts.iter().map(|mount| mount.host.as_path());
+        if let Some(mount) =
+            pod_proxy::key_exposed_by(&home_dir(), std::iter::once(cwd.as_path()).chain(mounts))
+        {
+            eprintln!(
+                "Error: --pod keeps the Runpod API key in ~/.claude-sandbox/runpod, and mounting {} would show it to the agent; launch from a project directory and leave that path out of --volume",
+                mount.display()
+            );
+            std::process::exit(2);
+        }
+    }
     let skills_archive = skills_archive_for_harness_homes(&harness_homes);
     let proxy_runtime_dir = create_proxy_runtime_dir().unwrap_or_else(|error| {
         eprintln!("Error: {error}");

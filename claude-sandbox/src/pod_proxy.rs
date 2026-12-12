@@ -7,7 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown};
@@ -23,9 +24,8 @@ use crate::git_proxy::random_hex_bytes;
 use crate::logging::{format_timestamp, log_line};
 use crate::runpod::{self, Client, Cpu, Error, Gpu, Pod, SshEndpoint};
 use crate::vm_proxy::{
-    RequestSlot, canonicalize_for_comparison, escape_log, find_executable, one_line,
-    parse_duration, paths_overlap, required_value, reserve_connection, truncate_log, unix_now,
-    validate_name,
+    RequestSlot, canonicalize_for_comparison, escape_log, executable_in, one_line, parse_duration,
+    paths_overlap, required_value, reserve_connection, truncate_log, unix_now, validate_name,
 };
 use crate::{proxy_log, proxy_socket};
 
@@ -42,7 +42,8 @@ pub(crate) const DEFAULT_MAX_LIFETIME: u64 = 8 * 3600;
 
 const LEASE: u64 = 10 * 60;
 const MAX_RENEWAL: u64 = 3600;
-/// A use that would move the lease by less than this is not worth a request.
+/// Moving the lease by less than this is not worth a request. It also keeps a
+/// client that logs in or renews in a loop from using up the request quota.
 const LEASE_SLACK: u64 = 30;
 const BOOT_LIMIT: u64 = 15 * 60;
 /// How long a started container gets to bring up its SSH server.
@@ -57,6 +58,11 @@ const RATE_EPSILON: f64 = 0.0005;
 const REAP_INTERVAL: Duration = Duration::from_secs(10);
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const PORTAL_CACHE: Duration = Duration::from_secs(10);
+/// Commands a minute that ask Runpod for information, each up to four
+/// requests of the 180 a minute that leases and deletions need as well.
+const MAX_QUERIES: usize = 20;
+/// Attempts, seconds apart, to see a create in the account's list of pods.
+const SETTLE_ATTEMPTS: usize = 5;
 const WAIT_SLICE: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -196,6 +202,10 @@ struct Record {
 }
 
 impl Record {
+    fn is(&self, id: &str) -> bool {
+        self.id.as_deref() == Some(id)
+    }
+
     fn cost_so_far(&self, now: u64) -> f64 {
         self.rate * now.saturating_sub(self.created) as f64 / 3600.0
     }
@@ -237,7 +247,10 @@ struct PodBridge {
     limits: Limits,
     session: Session,
     state: Mutex<State>,
+    queries: Mutex<VecDeque<Instant>>,
     sync_now: AtomicBool,
+    /// A create went unanswered, so its pod may still appear.
+    unsettled: AtomicBool,
     shutting_down: AtomicBool,
 }
 
@@ -258,7 +271,9 @@ impl PodBridge {
             runtime_dir: runtime_dir.to_path_buf(),
             limits,
             state: Mutex::new(State::default()),
+            queries: Mutex::default(),
             sync_now: AtomicBool::new(true),
+            unsettled: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -276,6 +291,15 @@ impl PodBridge {
             Ok(command) => command,
             Err(error) => return Response::error(error),
         };
+        let queries = matches!(
+            command,
+            PodCommand::Status | PodCommand::Gpus { .. } | PodCommand::Cpus | PodCommand::Launch(_)
+        );
+        if queries && !self.reserve_query(Instant::now()) {
+            return Response::error(
+                "too many requests to Runpod in the last minute; wait a minute and try again",
+            );
+        }
         match command {
             PodCommand::Help => Response::ok(HELP),
             PodCommand::Status => self.status(),
@@ -289,6 +313,21 @@ impl PodBridge {
             PodCommand::Renew { name, seconds } => self.renew(&name, seconds).into(),
             PodCommand::Delete { name } => self.delete(&name).into(),
         }
+    }
+
+    fn reserve_query(&self, now: Instant) -> bool {
+        let mut queries = self.queries.lock().expect("query lock poisoned");
+        while queries
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            queries.pop_front();
+        }
+        let free = queries.len() < MAX_QUERIES;
+        if free {
+            queries.push_back(now);
+        }
+        free
     }
 
     fn status(&self) -> Response {
@@ -550,15 +589,16 @@ impl PodBridge {
             });
             let (field, value) = compute;
             body[field] = value;
-            self.api
-                .create_pod(body)
-                .map_err(|error| launch_error(&error, &options.hardware))
+            self.api.create_pod(body).map_err(|error| {
+                if error.is_unanswered() {
+                    self.settle_unanswered(&options.name);
+                }
+                launch_error(&error, &options.hardware)
+            })
         });
         let pod = match created {
             Ok(pod) => pod,
             Err(error) => {
-                // An unanswered request may still have created the pod; the
-                // next sync deletes one no record claims.
                 self.state().pods.remove(&options.name);
                 self.remove_files(&options.name);
                 self.sync_now.store(true, Ordering::Release);
@@ -573,18 +613,42 @@ impl PodBridge {
         }
         // The catalog price is a list price; what counts is what Runpod bills.
         if let Err(error) = check_limits(&self.limits, &pods, rate) {
-            let _ = self.end(&options.name, &error);
+            let _ = self.end(&options.name, &pod.id, &error);
             return Err(error);
         }
         if self.shutting_down.load(Ordering::Acquire) {
-            let _ = self.end(&options.name, "the sandbox is shutting down");
+            let _ = self.end(&options.name, &pod.id, "the sandbox is shutting down");
             return Err("the sandbox is shutting down".to_string());
         }
+        // The next launch, of any sandbox, must see this pod when it checks
+        // the limits, so the lock is kept until the account lists it.
+        self.find_listed(|listed| listed.id == pod.id);
         Ok(format!(
             "Launched {}: {hardware}, {}/hour. Waiting for it to accept logins.\n",
             options.name,
             dollars(rate)
         ))
+    }
+
+    fn find_listed(&self, wanted: impl Fn(&Pod) -> bool) -> Option<Pod> {
+        (0..SETTLE_ATTEMPTS).find_map(|attempt| {
+            if attempt > 0 {
+                thread::sleep(Duration::from_secs(2));
+            }
+            self.api.pods().ok()?.into_iter().find(&wanted)
+        })
+    }
+
+    /// Deletes the pod of a create that got no answer, if there is one. Should
+    /// it appear later still, the next sync deletes it, as no record claims it.
+    fn settle_unanswered(&self, name: &str) {
+        let full_name = format!("{}{name}", self.own_prefix());
+        let deleted = self
+            .find_listed(|pod| pod.name == full_name)
+            .is_some_and(|pod| self.api.delete_pod(&pod.id).is_ok());
+        if !deleted {
+            self.unsettled.store(true, Ordering::Release);
+        }
     }
 
     /// The request fragment, description and hourly price for the hardware.
@@ -653,6 +717,7 @@ impl PodBridge {
                 Login::Gone => {
                     let _ = self.end(
                         name,
+                        &id,
                         "its container exited or it was removed while starting; check the image name and that the image runs an SSH server",
                     );
                     return;
@@ -663,6 +728,7 @@ impl PodBridge {
                 {
                     let _ = self.end(
                         name,
+                        &id,
                         "its container is running but does not accept SSH logins; the image must run an SSH server on port 22 that accepts the key in $PUBLIC_KEY, as the runpod/ images do",
                     );
                     return;
@@ -708,8 +774,13 @@ impl PodBridge {
             Err(_) => return Login::NotYet,
         };
         let logged_in = host_key.is_some_and(|host_key| {
-            self.write_ssh_files(name, &endpoint, &host_key).is_ok()
-                && self.login_works(name, &endpoint)
+            let written = {
+                // The name may belong to a newer pod by now.
+                let state = self.state();
+                state.pods.get(name).is_some_and(|record| record.is(id))
+                    && self.write_ssh_files(name, &endpoint, &host_key).is_ok()
+            };
+            written && self.login_works(name, &endpoint)
         });
         if logged_in {
             Login::Ready
@@ -719,14 +790,22 @@ impl PodBridge {
     }
 
     fn start_lease(&self, name: &str, id: &str) -> bool {
-        let Some(ends) = self.state().pods.get(name).map(|record| record.ends) else {
+        let Some((renewing, ends)) = self
+            .state()
+            .pods
+            .get(name)
+            .filter(|record| record.is(id))
+            .map(|record| (Arc::clone(&record.renewing), record.ends))
+        else {
             return true;
         };
+        let _order = renewing.lock().expect("lease lock poisoned");
         let expires = (unix_now() + LEASE).min(ends);
         if self.api.set_stop_at(id, expires).is_err() {
             return false;
         }
         if let Some(record) = self.state().pods.get_mut(name)
+            && record.is(id)
             && record.phase == Phase::Starting
         {
             record.expires = expires;
@@ -744,10 +823,14 @@ impl PodBridge {
                 let state = self.state();
                 match state.pods.get(name) {
                     Some(record) if record.phase == Phase::Ready => {
-                        return Response::ok(format!(
-                            "{name} is ready. Lease: {} left. Log in with `pod ssh {name}`.\n",
-                            span(record.expires.saturating_sub(unix_now()))
-                        ));
+                        return ready(&state, name)
+                            .map(|record| {
+                                format!(
+                                    "{name} is ready. Lease: {} left. Log in with `pod ssh {name}`.\n",
+                                    span(record.expires.saturating_sub(unix_now()))
+                                )
+                            })
+                            .into();
                     }
                     Some(Record {
                         phase: Phase::Ending(reason),
@@ -774,7 +857,7 @@ impl PodBridge {
     /// Resets the lease for a login the sandbox is about to make. The login
     /// itself runs in the sandbox with the files in the runtime directory.
     fn connect(&self, name: &str) -> Response {
-        match self.extend(name, LEASE, LEASE_SLACK) {
+        match self.extend(name, LEASE) {
             Ok(_) => Response::ok(""),
             Err(Extend::Refused(error)) => Response::error(error),
             // The pod is still there; losing one extension is no reason to
@@ -788,7 +871,7 @@ impl PodBridge {
 
     fn renew(&self, name: &str, seconds: u64) -> Result<String, String> {
         let (expires, ends) = self
-            .extend(name, seconds, 0)
+            .extend(name, seconds)
             .map_err(|(Extend::Refused(error) | Extend::Failed(error))| error)?;
         let capped = if expires == ends {
             " This is the pod's maximum lifetime; it cannot be renewed further."
@@ -804,7 +887,7 @@ impl PodBridge {
 
     /// Moves the lease to `seconds` from now, never earlier than it already
     /// is and never past the pod's lifetime. Returns the lease and lifetime.
-    fn extend(&self, name: &str, seconds: u64, slack: u64) -> Result<(u64, u64), Extend> {
+    fn extend(&self, name: &str, seconds: u64) -> Result<(u64, u64), Extend> {
         let renewing = {
             let state = self.state();
             Arc::clone(&ready(&state, name).map_err(Extend::Refused)?.renewing)
@@ -817,7 +900,7 @@ impl PodBridge {
             (id, record.expires, record.ends)
         };
         let target = (unix_now() + seconds).min(ends);
-        if target <= expires + slack {
+        if target <= expires + LEASE_SLACK {
             return Ok((expires, ends));
         }
         if let Err(error) = self.api.set_stop_at(&id, target) {
@@ -831,25 +914,30 @@ impl PodBridge {
             });
         }
         let mut state = self.state();
-        ready(&state, name).map_err(Extend::Refused)?;
-        if let Some(record) = state.pods.get_mut(name) {
-            record.expires = target;
+        // The old lease may have run out during the request. The reaper leaves
+        // a pod alone while its lease is being changed, so the new one counts.
+        match state.pods.get_mut(name).filter(|record| record.is(&id)) {
+            Some(record) if record.phase == Phase::Ready => {
+                record.expires = target;
+                Ok((target, ends))
+            }
+            _ => Err(Extend::Refused(format!(
+                "{name} was deleted in the meantime"
+            ))),
         }
-        Ok((target, ends))
     }
 
     fn delete(&self, name: &str) -> Result<String, String> {
-        let (created, rate) = {
+        let (id, created, rate) = {
             let state = self.state();
             let record = state.pods.get(name).ok_or_else(|| missing(&state, name))?;
-            if record.id.is_none() {
-                return Err(format!(
-                    "{name} is still being created; try again in a moment"
-                ));
-            }
-            (record.created, record.rate)
+            let id = record
+                .id
+                .clone()
+                .ok_or_else(|| format!("{name} is still being created; try again in a moment"))?;
+            (id, record.created, record.rate)
         };
-        self.end(name, "it was deleted with `pod delete`")
+        self.end(name, &id, "it was deleted with `pod delete`")
             .map_err(|error| {
                 format!(
                     "could not delete {name} yet: {error}; the bridge keeps trying, and Runpod stops the pod when its lease ends"
@@ -864,30 +952,20 @@ impl PodBridge {
     }
 
     /// Deletes a pod. The record stays until Runpod confirms, and the reaper
-    /// retries until it does.
-    fn end(&self, name: &str, reason: &str) -> Result<(), String> {
-        let id = {
-            let mut state = self.state();
-            let Some(record) = state.pods.get_mut(name) else {
-                return Ok(());
-            };
-            let Some(id) = record.id.clone() else {
-                return Ok(());
-            };
-            if !matches!(record.phase, Phase::Ending(_)) {
-                record.phase = Phase::Ending(reason.to_string());
+    /// retries until it does. The id matters: a name can be taken over by a
+    /// newer pod at any moment.
+    fn end(&self, name: &str, id: &str, reason: &str) -> Result<(), String> {
+        match self.state().pods.get_mut(name) {
+            Some(record) if record.is(id) => {
+                if !matches!(record.phase, Phase::Ending(_)) {
+                    record.phase = Phase::Ending(reason.to_string());
+                }
             }
-            id
-        };
-        self.api
-            .delete_pod(&id)
-            .map_err(|error| error.to_string())?;
+            _ => return Ok(()),
+        }
+        self.api.delete_pod(id).map_err(|error| error.to_string())?;
         let mut state = self.state();
-        if state
-            .pods
-            .get(name)
-            .is_some_and(|record| record.id.as_ref() == Some(&id))
-        {
+        if state.pods.get(name).is_some_and(|record| record.is(id)) {
             let record = state.pods.remove(name).expect("record was just found");
             let reason = match record.phase {
                 Phase::Ending(reason) => reason,
@@ -913,8 +991,13 @@ impl PodBridge {
         let due = self
             .state()
             .pods
-            .iter()
+            .iter_mut()
             .filter_map(|(name, record)| {
+                let id = record.id.clone()?;
+                // While the lease is being changed, the outcome decides.
+                let Ok(_order) = record.renewing.try_lock() else {
+                    return None;
+                };
                 let reason = match &record.phase {
                     Phase::Ending(reason) => reason.clone(),
                     _ if now < record.expires => return None,
@@ -929,11 +1012,12 @@ impl PodBridge {
                         "its lease ran out; renew a pod you still need with `pod renew`".to_string()
                     }
                 };
-                Some((name.clone(), reason))
+                record.phase = Phase::Ending(reason.clone());
+                Some((name.clone(), id, reason))
             })
             .collect::<Vec<_>>();
         due.into_iter()
-            .map(|(name, reason)| match self.end(&name, &reason) {
+            .map(|(name, id, reason)| match self.end(&name, &id, &reason) {
                 Ok(()) => format!("ended {name}: {reason}"),
                 Err(error) => format!("could not delete {name}, will retry: {error}"),
             })
@@ -967,7 +1051,7 @@ impl PodBridge {
             };
             if over {
                 let reason = "its container exited, or it was removed outside the sandbox";
-                let _ = self.end(&name, reason);
+                let _ = self.end(&name, &id, reason);
                 events.push(format!("ended {name}: {reason}"));
             }
         }
@@ -979,7 +1063,7 @@ impl PodBridge {
                 Some(name) => match self.state().pods.get(name) {
                     // A create in flight: this may be its pod.
                     Some(Record { id: None, .. }) => false,
-                    Some(record) => record.id.as_ref() != Some(&pod.id),
+                    Some(record) => !record.is(&pod.id),
                     None => true,
                 },
                 None => pod.is_over() || dead.iter().any(|session| session.owns(&pod.name)),
@@ -1011,9 +1095,14 @@ impl PodBridge {
             if attempt > 0 {
                 thread::sleep(Duration::from_secs(2));
             }
-            let names = self.state().pods.keys().cloned().collect::<Vec<_>>();
-            for name in names {
-                if let Err(error) = self.end(&name, "the sandbox exited") {
+            let known = self
+                .state()
+                .pods
+                .iter()
+                .filter_map(|(name, record)| Some((name.clone(), record.id.clone()?)))
+                .collect::<Vec<_>>();
+            for (name, id) in known {
+                if let Err(error) = self.end(&name, &id, "the sandbox exited") {
                     log(&format!("could not delete {name}: {error}"));
                 }
             }
@@ -1029,7 +1118,7 @@ impl PodBridge {
                         .filter(|pod| self.api.delete_pod(&pod.id).is_err())
                         .count();
                     if left == 0 {
-                        return true;
+                        return !self.unsettled.load(Ordering::Acquire);
                     }
                 }
                 // Without a key nothing was ever created.
@@ -1058,7 +1147,8 @@ impl PodBridge {
         self.remove_files(name);
         let directory = self.pod_dir(name);
         make_private_dir(&directory)?;
-        let keygen = find_executable("ssh-keygen").ok_or("ssh-keygen was not found in PATH")?;
+        let keygen = host_tool("ssh-keygen", &self.workspace_root)
+            .ok_or("ssh-keygen was not found in PATH")?;
         let key = directory.join("id");
         let output = Command::new(keygen)
             .args(["-q", "-t", "ed25519", "-N", "", "-C"])
@@ -1100,7 +1190,7 @@ impl PodBridge {
 
     fn login_works(&self, name: &str, endpoint: &SshEndpoint) -> bool {
         let (Some(ssh), Ok(options)) = (
-            find_executable("ssh"),
+            host_tool("ssh", &self.workspace_root),
             ssh_options(name, &self.pod_dir(name), endpoint),
         ) else {
             return false;
@@ -1172,6 +1262,35 @@ fn key_file(home: &Path) -> PathBuf {
     private_dir(home).join("api-key")
 }
 
+/// A program from PATH that the sandbox cannot have put there: one in the
+/// workspace would run on the host with the user's rights.
+fn host_tool(name: &str, workspace: &Path) -> Option<PathBuf> {
+    tool_outside(&env::var_os("PATH")?, name, workspace)
+}
+
+fn tool_outside(path: &OsStr, name: &str, workspace: &Path) -> Option<PathBuf> {
+    let workspace = canonicalize_for_comparison(workspace);
+    env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .filter(|directory| !canonicalize_for_comparison(directory).starts_with(&workspace))
+        .filter_map(|directory| executable_in(&directory, name))
+        .find(|program| !program.starts_with(&workspace))
+}
+
+/// The first of the host directories that would show the Runpod key to a
+/// sandbox they are mounted in.
+pub(crate) fn key_exposed_by<'a>(
+    home: &Path,
+    mut mounts: impl Iterator<Item = &'a Path>,
+) -> Option<&'a Path> {
+    let key = canonicalize_for_comparison(&key_file(home));
+    let private = canonicalize_for_comparison(&private_dir(home));
+    mounts.find(|mount| {
+        let mount = canonicalize_for_comparison(mount);
+        paths_overlap(&mount, &private) || paths_overlap(&mount, &key)
+    })
+}
+
 fn make_private_dir(path: &Path) -> Result<(), String> {
     DirBuilder::new()
         .recursive(true)
@@ -1207,8 +1326,10 @@ fn open_session(directory: &Path) -> Result<Session, String> {
     lock.lock()
         .map_err(|error| format!("could not lock the pod session: {error}"))?;
     let file = directory.join(&id);
-    fs::rename(&staged, &file)
-        .map_err(|error| format!("could not record the pod session: {error}"))?;
+    // Unlike a rename, a link never replaces a session with the same id.
+    let linked = fs::hard_link(&staged, &file);
+    let _ = fs::remove_file(&staged);
+    linked.map_err(|error| format!("could not record the pod session: {error}"))?;
     Ok(Session {
         id,
         file,
@@ -1256,7 +1377,7 @@ fn local_checks(
         "OK   Workspace does not overlap the Runpod key".to_string()
     }];
     for tool in ["ssh", "ssh-keygen"] {
-        if find_executable(tool).is_none() {
+        if host_tool(tool, &workspace).is_none() {
             lines.push(format!(
                 "FAIL {tool} was not found in PATH; install the OpenSSH client"
             ));
@@ -1290,17 +1411,28 @@ fn missing(state: &State, name: &str) -> String {
     }
 }
 
-/// Number and hourly cost of the sandbox pods on the account that still run.
-fn in_use(pods: &[Pod]) -> (usize, f64) {
+/// The sandbox pods on the account that still run. Stopped ones are not billed
+/// and wait for a sync to delete them.
+fn running(pods: &[Pod]) -> impl Iterator<Item = &Pod> {
     pods.iter()
         .filter(|pod| pod.name.starts_with(POD_PREFIX) && !pod.is_over())
-        .fold((0, 0.0), |(count, hourly), pod| {
-            (count + 1, hourly + pod.cost.unwrap_or(0.0))
-        })
+}
+
+/// Number and hourly cost of the running sandbox pods.
+fn in_use(pods: &[Pod]) -> (usize, f64) {
+    running(pods).fold((0, 0.0), |(count, hourly), pod| {
+        (count + 1, hourly + pod.cost.unwrap_or(0.0))
+    })
 }
 
 fn check_limits(limits: &Limits, pods: &[Pod], price: f64) -> Result<(), String> {
     let (count, hourly) = in_use(pods);
+    if let Some(pod) = running(pods).find(|pod| pod.cost.is_none()) {
+        return Err(format!(
+            "Runpod does not say what {} costs, so the cost limit cannot be checked; try again shortly",
+            pod.name
+        ));
+    }
     if count >= limits.max_count {
         return Err(format!(
             "{count} pods are running, counting every sandbox of the user, and the limit is {}; delete one of yours, or ask the user to raise --pod-max-count",
@@ -1850,6 +1982,8 @@ mod tests {
         pods: Vec<Value>,
         requests: Vec<(String, Value)>,
         refuse_deletes: bool,
+        /// Creates pods but answers with a server error.
+        lose_creates: bool,
         billed_rate: f64,
     }
 
@@ -1945,7 +2079,11 @@ mod tests {
                     "cost": account.billed_rate
                 });
                 account.pods.push(pod.clone());
-                (201, pod)
+                if account.lose_creates {
+                    (502, Value::Null)
+                } else {
+                    (201, pod)
+                }
             }
             ("DELETE", _) if account.refuse_deletes => (500, json!({ "detail": "try later" })),
             ("DELETE", _) if found.is_some() => {
@@ -2081,6 +2219,9 @@ mod tests {
         assert!(check_limits(&LIMITS, &pods, 0.4).is_ok());
         assert!(check_limits(&LIMITS, &pods, 0.41).is_err());
         assert!(check_limits(&LIMITS, &pods, 0.0).is_err());
+        pods[2].cost = None;
+        assert!(check_limits(&LIMITS, &pods, 0.4).is_err());
+        pods[2].cost = Some(0.6);
         pods.push(pod("claude-sandbox-bb-web", "STARTING", 0.1));
         assert!(check_limits(&LIMITS, &pods, 0.1).is_err());
     }
@@ -2119,6 +2260,92 @@ mod tests {
     }
 
     #[test]
+    fn pod_of_an_unanswered_create_is_deleted() {
+        let fixture = Fixture::new();
+        fixture.runpod.account.lock().unwrap().lose_creates = true;
+
+        assert!(fixture.bridge.create(&options("web --cpu cpu3c")).is_err());
+        assert_eq!(fixture.runpod.bodies("POST /pods").len(), 1);
+        assert!(fixture.runpod.pod_ids().is_empty());
+    }
+
+    #[test]
+    fn work_on_an_old_pod_spares_a_new_one_of_the_same_name() {
+        let fixture = Fixture::new();
+        let now = unix_now();
+        fixture.ready_pod("web", now + 600, now + 3600);
+        fixture.bridge.state().pods.get_mut("web").unwrap().phase = Phase::Starting;
+
+        fixture.bridge.end("web", "old", "it is gone").unwrap();
+        assert!(fixture.bridge.start_lease("web", "old"));
+        assert_eq!(fixture.runpod.pod_ids(), ["web"]);
+        assert_eq!(fixture.bridge.state().pods["web"].phase, Phase::Starting);
+    }
+
+    #[test]
+    fn expiry_waits_for_a_renewal_under_way() {
+        let fixture = Fixture::new();
+        let now = unix_now();
+        fixture.ready_pod("web", now, now + 3600);
+        let renewing = Arc::clone(&fixture.bridge.state().pods["web"].renewing);
+
+        let order = renewing.lock().unwrap();
+        assert!(fixture.bridge.reap(now).is_empty());
+        drop(order);
+        assert_eq!(fixture.bridge.reap(now).len(), 1);
+        assert!(fixture.runpod.pod_ids().is_empty());
+    }
+
+    #[test]
+    fn queries_are_limited_by_the_minute() {
+        let fixture = Fixture::new();
+        let now = Instant::now();
+        assert!((0..MAX_QUERIES).all(|_| fixture.bridge.reserve_query(now)));
+        assert!(!fixture.bridge.reserve_query(now + Duration::from_secs(59)));
+        assert!(fixture.bridge.reserve_query(now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn host_tools_never_come_from_the_workspace() {
+        let fixture = Fixture::new();
+        let (bin, outside) = (fixture.root.join("workspace/bin"), fixture.root.join("bin"));
+        for directory in [&bin, &outside] {
+            make_private_dir(directory).unwrap();
+            fs::write(directory.join("ssh"), "").unwrap();
+            fs::set_permissions(directory.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let find = |directories: &[&Path]| {
+            let path = env::join_paths(directories).unwrap();
+            tool_outside(&path, "ssh", &fixture.root.join("workspace"))
+        };
+        assert_eq!(find(&[&bin, Path::new(".")]), None);
+        assert_eq!(
+            find(&[&bin, &outside]),
+            fs::canonicalize(outside.join("ssh")).ok()
+        );
+    }
+
+    #[test]
+    fn mounts_that_show_the_key_are_found() {
+        let fixture = Fixture::new();
+        let home = fixture.root.join("home");
+        let project = home.join("project");
+        make_private_dir(&project).unwrap();
+        let link = fixture.root.join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+
+        let exposed = |mount: &Path| key_exposed_by(&home, [mount].into_iter()).is_some();
+        assert!(!exposed(&project));
+        assert!(exposed(&home));
+        assert!(exposed(&link));
+        assert!(exposed(&key_file(&home)));
+        // A key kept elsewhere behind a symlink is protected where it is.
+        fs::rename(key_file(&home), project.join("key")).unwrap();
+        std::os::unix::fs::symlink(project.join("key"), key_file(&home)).unwrap();
+        assert!(exposed(&project));
+    }
+
+    #[test]
     fn pod_billed_above_the_limit_is_deleted_again() {
         let fixture = Fixture::new();
         fixture.runpod.account.lock().unwrap().billed_rate = 1.5;
@@ -2134,12 +2361,12 @@ mod tests {
         fixture.ready_pod("web", now + 1800, now + 3000);
 
         assert_eq!(
-            fixture.bridge.extend("web", LEASE, LEASE_SLACK).unwrap(),
+            fixture.bridge.extend("web", LEASE).unwrap(),
             (now + 1800, now + 3000)
         );
         assert!(fixture.runpod.bodies("PATCH /pods/web").is_empty());
         assert_eq!(
-            fixture.bridge.extend("web", 3600, 0).unwrap(),
+            fixture.bridge.extend("web", 3600).unwrap(),
             (now + 3000, now + 3000)
         );
         assert_eq!(
@@ -2157,7 +2384,7 @@ mod tests {
         fixture.runpod.account.lock().unwrap().refuse_deletes = true;
 
         fixture.bridge.reap(now);
-        assert!(fixture.bridge.extend("over", LEASE, 0).is_err());
+        assert!(fixture.bridge.extend("over", LEASE).is_err());
         assert_eq!(fixture.runpod.pod_ids(), ["over", "kept"]);
 
         fixture.runpod.account.lock().unwrap().refuse_deletes = false;
