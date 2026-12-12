@@ -15,7 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, process, thread};
 
@@ -56,6 +56,7 @@ const RATE_EPSILON: f64 = 0.0005;
 
 const REAP_INTERVAL: Duration = Duration::from_secs(10);
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+const PORTAL_CACHE: Duration = Duration::from_secs(10);
 const WAIT_SLICE: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1638,6 +1639,51 @@ fn parse_launch(args: &[String]) -> Result<LaunchOptions, String> {
     })
 }
 
+/// The sandbox pods on the account, for the admin portal. Answers are reused
+/// for a few seconds, as open pages share Runpod's request quota with the
+/// bridges.
+pub(crate) fn portal_pods() -> Result<Value, String> {
+    static CACHE: Mutex<Option<(Instant, Result<Value, String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, answer)) = cache.as_ref()
+        && at.elapsed() < PORTAL_CACHE
+    {
+        return answer.clone();
+    }
+    let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
+    let answer = Client::new(runpod::API_URL, &key_file(&home))
+        .and_then(|client| client.raw_pods().map_err(|error| error.to_string()))
+        .map(|pods| pods.iter().filter_map(portal_pod).collect());
+    *cache = Some((Instant::now(), answer.clone()));
+    answer
+}
+
+fn portal_pod(pod: &Value) -> Option<Value> {
+    let name = pod["name"].as_str()?;
+    name.starts_with(POD_PREFIX).then(|| {
+        let hardware = match (pod["gpu"]["id"].as_str(), pod["cpu"]["id"].as_str()) {
+            (Some(gpu), _) => match pod["gpu"]["count"].as_u64() {
+                Some(count) if count > 1 => format!("{count} x {gpu}"),
+                _ => gpu.to_string(),
+            },
+            (None, Some(cpu)) => match pod["cpu"]["vcpuCount"].as_u64() {
+                Some(count) => format!("{cpu} {count} vCPU"),
+                None => cpu.to_string(),
+            },
+            (None, None) => String::new(),
+        };
+        json!({
+            "name": name,
+            "status": pod["status"],
+            "hardware": hardware,
+            "image": pod["image"],
+            "cost": pod["cost"],
+            "created_at": pod["createdAt"],
+            "stop_at": pod["stopAt"],
+        })
+    })
+}
+
 /// Setup problems that can be found without contacting Runpod.
 pub(crate) fn preflight(home: &Path, workspace_root: &Path) -> Vec<String> {
     let key = Client::new(runpod::API_URL, &key_file(home)).and_then(|client| client.key());
@@ -2149,6 +2195,19 @@ mod tests {
         assert!(!sessions.join(&dead).exists());
         assert!(sessions.join(&alive.id).exists());
         assert!(fixture.bridge.state().pods.contains_key("mine"));
+    }
+
+    #[test]
+    fn portal_shows_sandbox_pods_only() {
+        assert_eq!(portal_pod(&json!({"name": "my-own-pod"})), None);
+        let pod = portal_pod(&json!({
+            "name": "claude-sandbox-0000ffff-web",
+            "gpu": {"id": "NVIDIA A40", "count": 2},
+            "env": {"SECRET": "value"},
+        }))
+        .unwrap();
+        assert_eq!(pod["hardware"], "2 x NVIDIA A40");
+        assert!(!pod.to_string().contains("SECRET"));
     }
 
     #[test]

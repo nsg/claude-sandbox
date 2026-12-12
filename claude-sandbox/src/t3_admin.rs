@@ -15,6 +15,8 @@ use crate::managed_fetch;
 use crate::managed_gh;
 use crate::managed_push::{self, ApprovalScope};
 use crate::novnc_assets;
+use crate::pod_dashboard;
+use crate::pod_proxy;
 use crate::portal_ui::{self, Nav};
 use crate::usage_api;
 use crate::usage_collector;
@@ -49,6 +51,7 @@ struct Config {
     notices: Mutex<HashMap<String, (Instant, Notice)>>,
     display_command: fn(&str) -> Command,
     vm_instances: Option<fn() -> Result<serde_json::Value, String>>,
+    pods: Option<fn() -> Result<serde_json::Value, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +86,7 @@ pub struct RunOptions<'a> {
     pub gh_state_dir: &'a Path,
     pub usage_state_dir: &'a Path,
     pub vm_enabled: bool,
+    pub pod_enabled: bool,
 }
 
 pub fn run(options: RunOptions<'_>) {
@@ -114,6 +118,9 @@ pub fn run(options: RunOptions<'_>) {
         vm_instances: options
             .vm_enabled
             .then_some(vm_proxy::portal_instances as fn() -> _),
+        pods: options
+            .pod_enabled
+            .then_some(pod_proxy::portal_pods as fn() -> _),
     });
 
     usage_collector::start(
@@ -504,6 +511,16 @@ fn handle_connection(mut stream: TcpStream, config: &Config) {
         return;
     }
 
+    if request.method == "GET" && request.path == "/assets/pods.js" {
+        send_script(&mut stream, pod_dashboard::SCRIPT);
+        return;
+    }
+
+    if request.method == "GET" && request.path == "/api/pods" {
+        send_pods(&mut stream, &request, config);
+        return;
+    }
+
     if request.method == "GET" && request.path == "/api/vms" {
         send_vms(&mut stream, &request, config);
         return;
@@ -561,6 +578,7 @@ fn handle_connection(mut stream: TcpStream, config: &Config) {
                 Page::Access => render_access(config, notice.as_ref()),
                 Page::System => render_system(config, None, notice.as_ref()),
                 Page::Vms => render_vms(config),
+                Page::Pods => render_pods(config),
                 page => render_inbox(config, Some(&page), notice.as_ref()),
             }
         };
@@ -1120,6 +1138,7 @@ enum Page {
     Request(Option<RequestKey>),
     Access,
     Vms,
+    Pods,
     System,
 }
 
@@ -1129,6 +1148,7 @@ fn parse_page(path: &str) -> Option<Page> {
         "/access" => Some(Page::Access),
         "/system" => Some(Page::System),
         "/vms" => Some(Page::Vms),
+        "/pods" => Some(Page::Pods),
         _ => path
             .strip_prefix("/r/")
             .map(|key| Page::Request(RequestKey::parse(key))),
@@ -1142,6 +1162,7 @@ fn login_target(next: Option<&str>) -> String {
         Some(Page::Access) => "/access".to_string(),
         Some(Page::System) => "/system".to_string(),
         Some(Page::Vms) => "/vms".to_string(),
+        Some(Page::Pods) => "/pods".to_string(),
         Some(Page::Request(Some(key))) => key.path(),
         _ => "/".to_string(),
     }
@@ -1339,6 +1360,7 @@ fn top_bar(config: &Config, nav: Nav, pending: usize) -> String {
         config.portal_port,
         &escape_html(&config.csrf_token),
         config.vm_instances.is_some(),
+        config.pods.is_some(),
     )
 }
 
@@ -2293,6 +2315,47 @@ fn send_vms(stream: &mut TcpStream, request: &Request, config: &Config) {
         (
             404,
             serde_json::json!({"error": "The Virtual Machine Bridge is off."}),
+        )
+    };
+    send_json(stream, status, &body);
+}
+
+fn render_pods(config: &Config) -> String {
+    let pending = pending_requests(config).len();
+    if config.pods.is_none() {
+        return app_page(
+            config,
+            Nav::Pods,
+            pending,
+            "Pods",
+            &pod_dashboard::disabled_main(),
+        );
+    }
+    portal_ui::page(
+        "Pods · Sandbox Admin",
+        "app",
+        pod_dashboard::STYLE,
+        r#"<script src="/assets/pods.js" defer></script>"#,
+        &format!(
+            "{}{}",
+            top_bar(config, Nav::Pods, pending),
+            pod_dashboard::main()
+        ),
+    )
+}
+
+fn send_pods(stream: &mut TcpStream, request: &Request, config: &Config) {
+    let (status, body) = if !is_authorized(request, config) {
+        (401, serde_json::json!({"error": "The portal is locked."}))
+    } else if let Some(pods) = config.pods {
+        match pods() {
+            Ok(pods) => (200, serde_json::json!({ "pods": pods })),
+            Err(error) => (503, serde_json::json!({ "error": error })),
+        }
+    } else {
+        (
+            404,
+            serde_json::json!({"error": "The Runpod pod bridge is off."}),
         )
     };
     send_json(stream, status, &body);
@@ -3449,6 +3512,38 @@ mod tests {
     }
 
     #[test]
+    fn pod_page_and_api_follow_the_bridge_and_the_session() {
+        let workspace = temporary_workspace("pods");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut config = test_config(&workspace);
+        let get = |config: &Config, path: &str, cookie: &str| {
+            make_request(
+                config,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{cookie}\r\n"),
+            )
+        };
+        let session = "Cookie: t3_admin_session=session\r\n";
+
+        let off = get(&config, "/api/pods", session);
+        let off_page = get(&config, "/pods", session);
+        config.pods = Some(|| Ok(serde_json::json!([{"name": "claude-sandbox-web"}])));
+        let locked = get(&config, "/api/pods", "");
+        let api = get(&config, "/api/pods", session);
+        let page = get(&config, "/pods", session);
+        std::fs::remove_dir(&workspace).unwrap();
+
+        assert!(off.starts_with("HTTP/1.1 404"));
+        assert!(!off_page.contains("/assets/pods.js"));
+        assert!(!off_page.contains(r#"href="/pods""#));
+        assert!(locked.starts_with("HTTP/1.1 401"));
+        assert!(!locked.contains("claude-sandbox-web"));
+        assert!(api.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(api.contains("claude-sandbox-web"));
+        assert!(page.contains(r#"<a class="on" href="/pods">Pods</a>"#));
+        assert!(page.contains(r#"<script src="/assets/pods.js" defer></script>"#));
+    }
+
+    #[test]
     fn display_page_and_assets_are_authenticated() {
         let workspace = temporary_workspace("display-routes");
         std::fs::create_dir(&workspace).unwrap();
@@ -3780,6 +3875,7 @@ mod tests {
             notices: Mutex::new(HashMap::new()),
             display_command: echo_display_command,
             vm_instances: None,
+            pods: None,
         };
         (config, restart_rx)
     }

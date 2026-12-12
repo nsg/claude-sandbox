@@ -7,6 +7,7 @@ mod managed_fetch;
 mod managed_gh;
 mod managed_push;
 mod novnc_assets;
+mod pod_dashboard;
 mod pod_proxy;
 mod portal_ui;
 mod proxy_log;
@@ -237,6 +238,9 @@ enum Commands {
         /// Show the Virtual Machine Bridge's VMs in the portal
         #[arg(long)]
         vm: bool,
+        /// Show the Runpod pod bridge's pods in the portal
+        #[arg(long)]
+        pod: bool,
     },
     /// Start the virtual machine proxy (internal, spawned automatically)
     #[command(hide = true)]
@@ -603,6 +607,7 @@ struct T3AdminConfig<'a> {
     gh_state_dir: &'a Path,
     usage_state_dir: &'a Path,
     vm_enabled: bool,
+    pod_enabled: bool,
 }
 
 fn ensure_t3_admin(config: &T3AdminConfig<'_>) {
@@ -630,6 +635,9 @@ fn ensure_t3_admin(config: &T3AdminConfig<'_>) {
         .arg(config.usage_state_dir);
     if config.vm_enabled {
         command.arg("--vm");
+    }
+    if config.pod_enabled {
+        command.arg("--pod");
     }
     command
         .stdin(std::process::Stdio::null())
@@ -1988,6 +1996,7 @@ fn run_internal_command(command: Option<&Commands>) -> bool {
             gh_state_dir,
             usage_state_dir,
             vm,
+            pod,
         }) => {
             t3_admin::run(t3_admin::RunOptions {
                 portal_port: *port,
@@ -2000,6 +2009,7 @@ fn run_internal_command(command: Option<&Commands>) -> bool {
                 gh_state_dir,
                 usage_state_dir,
                 vm_enabled: *vm,
+                pod_enabled: *pod,
             });
         }
         Some(Commands::VmProxy {
@@ -2380,6 +2390,7 @@ fn main() {
                     gh_state_dir: &state.gh,
                     usage_state_dir: &state.usage,
                     vm_enabled: cli.vm,
+                    pod_enabled: cli.pod,
                 });
             }
 

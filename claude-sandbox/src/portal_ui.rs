@@ -352,6 +352,7 @@ pub enum Nav {
     Display,
     Usage,
     Vms,
+    Pods,
     System,
 }
 
@@ -391,7 +392,14 @@ pub fn public_bar() -> String {
     )
 }
 
-pub fn top_bar(active: Nav, pending: usize, port: u16, csrf: &str, vms: bool) -> String {
+pub fn top_bar(
+    active: Nav,
+    pending: usize,
+    port: u16,
+    csrf: &str,
+    vms: bool,
+    pods: bool,
+) -> String {
     let tab = |nav: Nav, href: &str, label: &str, extra: &str| {
         let class = if nav == active { " class=\"on\"" } else { "" };
         format!(r#"<a{class} href="{href}">{label}{extra}</a>"#)
@@ -406,8 +414,13 @@ pub fn top_bar(active: Nav, pending: usize, port: u16, csrf: &str, vms: bool) ->
     } else {
         String::new()
     };
+    let pods = if pods {
+        tab(Nav::Pods, "/pods", "Pods", "")
+    } else {
+        String::new()
+    };
     format!(
-        r#"<header class="top"><a class="brand" href="/"><span class="mark">{ICON_MARK}</span><span>Sandbox Admin<small>claude-sandbox · port {port}</small></span></a><nav class="nav">{}{}{}{}{vms}{}</nav><div class="spacer"></div><div class="tools">{}<form method="post" action="/lock"><input type="hidden" name="csrf" value="{csrf}"><button class="iconbtn" title="Lock the portal in this browser" aria-label="Lock">{ICON_LOCK}</button></form></div></header>"#,
+        r#"<header class="top"><a class="brand" href="/"><span class="mark">{ICON_MARK}</span><span>Sandbox Admin<small>claude-sandbox · port {port}</small></span></a><nav class="nav">{}{}{}{}{vms}{pods}{}</nav><div class="spacer"></div><div class="tools">{}<form method="post" action="/lock"><input type="hidden" name="csrf" value="{csrf}"><button class="iconbtn" title="Lock the portal in this browser" aria-label="Lock">{ICON_LOCK}</button></form></div></header>"#,
         tab(Nav::Inbox, "/", "Inbox", &badge),
         tab(Nav::Access, "/access", "Access", ""),
         tab(Nav::Display, "/display", "Display", ""),

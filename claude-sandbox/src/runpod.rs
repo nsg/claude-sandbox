@@ -224,6 +224,10 @@ impl Client {
     }
 
     pub fn pods(&self) -> Result<Vec<Pod>, Error> {
+        parse(Value::Array(self.raw_pods()?))
+    }
+
+    pub fn raw_pods(&self) -> Result<Vec<Value>, Error> {
         let mut pods = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -232,7 +236,7 @@ impl Client {
                 None => "/pods".to_string(),
             };
             let mut value = self.call(Method::GET, &path, None)?;
-            pods.extend(parse::<Vec<Pod>>(value["pods"].take())?);
+            pods.extend(parse::<Vec<Value>>(value["pods"].take())?);
             let next = value["pagination"]["nextCursor"]
                 .as_str()
                 .map(str::to_string);

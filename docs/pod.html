@@ -148,6 +148,11 @@ verifies that it reached the right machine.</p>
 <p>The only open port is SSH. A pod image must run an SSH server on port 22 that accepts the key in
 <code>$PUBLIC_KEY</code>, which Runpod&#39;s own images do. Traffic between the sandbox and a pod uses the
 sandbox&#39;s normal network access, and what an agent copies to a pod leaves your machine.</p>
+<h2 id="portal"><a class="anchor" href="#portal" aria-hidden="true">#</a>Admin portal</h2>
+<p>When the sandbox runs with <code>--pod</code> and the <a href="t3code.html#admin-portal">admin portal</a>,
+the portal gains a <strong>Pods</strong> page. It lists the pods of all your sandboxes with their hardware,
+image, time left, cost per hour and estimated cost so far, and refreshes every 15 seconds. The page only reads:
+pods are still launched and deleted with <code>pod</code>.</p>
 <h2 id="logs"><a class="anchor" href="#logs" aria-hidden="true">#</a>Logs</h2>
 <p>Every command, lease end and deletion is logged to
 <code>~/.claude-sandbox/projects/&lt;project&gt;/logs/pod-proxy.log</code>.</p>
@@ -166,6 +171,7 @@ sandbox&#39;s normal network access, and what an agent copies to a pod leaves yo
           <li><a href="#limits">Limits</a></li>
           <li><a href="#commands">Commands</a></li>
           <li><a href="#logins">How logins work</a></li>
+          <li><a href="#portal">Admin portal</a></li>
           <li><a href="#logs">Logs</a></li>
         </ul>
       </nav>
