@@ -7,9 +7,11 @@ mod managed_fetch;
 mod managed_gh;
 mod managed_push;
 mod novnc_assets;
+mod pod_proxy;
 mod portal_ui;
 mod proxy_log;
 mod proxy_socket;
+mod runpod;
 mod service;
 mod ssh_proxy;
 mod t3_admin;
@@ -49,6 +51,7 @@ const IMAGE_SOURCE_LABEL: &str =
 const GH_PROXY_SOCKET_NAME: &str = "gh-proxy.sock";
 const GIT_PROXY_SOCKET_NAME: &str = "git-proxy.sock";
 const VM_PROXY_SOCKET_NAME: &str = "vm-proxy.sock";
+const POD_PROXY_SOCKET_NAME: &str = "pod-proxy.sock";
 const SSH_PROXY_SOCKET_NAME: &str = "ssh-proxy.sock";
 const CONTAINER_PROXY_RUNTIME_DIR: &str = "/run/claude-sandbox";
 // Must match the default session name in config/wrap.sh.
@@ -115,6 +118,22 @@ struct Cli {
     /// Allow the agent to create and drive virtual machines through Incus on the host (see "Virtual Machine Bridge")
     #[arg(long)]
     vm: bool,
+
+    /// Allow the agent to run short-lived pods on your Runpod account, which costs money (see "Runpod pod bridge")
+    #[arg(long)]
+    pod: bool,
+
+    /// Most pods at once, across all sandboxes (needs --pod)
+    #[arg(long, value_name = "N", requires = "pod", default_value_t = pod_proxy::DEFAULT_MAX_COUNT, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100))]
+    pod_max_count: usize,
+
+    /// Most dollars per hour for all pods together (needs --pod)
+    #[arg(long, value_name = "USD", requires = "pod", default_value_t = pod_proxy::DEFAULT_MAX_HOURLY, value_parser = parse_hourly_limit)]
+    pod_max_hourly: f64,
+
+    /// Longest a single pod may exist, such as 90m or 8h (needs --pod; default: 8h)
+    #[arg(long, value_name = "DURATION", requires = "pod", value_parser = parse_pod_lifetime)]
+    pod_max_lifetime: Option<u64>,
 
     /// Start the admin portal (t3code only; needs CLAUDE_SANDBOX_PORTAL_PIN) and let it approve pushes, fetches and cross-repository GitHub actions
     #[arg(long)]
@@ -237,6 +256,32 @@ enum Commands {
         /// Launcher process to watch for shutdown
         #[arg(long)]
         parent_pid: u32,
+    },
+    /// Start the Runpod pod proxy (internal, spawned automatically)
+    #[command(hide = true)]
+    PodProxy {
+        /// Socket path (absolute)
+        #[arg(long)]
+        socket: String,
+        /// Persistent log path
+        #[arg(long)]
+        log: PathBuf,
+        /// Host workspace root, which must not contain the Runpod key
+        #[arg(long)]
+        workspace_root: PathBuf,
+        /// Host proxy runtime directory used for the pods' SSH files
+        #[arg(long)]
+        runtime_dir: PathBuf,
+        /// Launcher process to watch for shutdown
+        #[arg(long)]
+        parent_pid: u32,
+        #[arg(long)]
+        max_count: usize,
+        #[arg(long)]
+        max_hourly: f64,
+        /// Seconds
+        #[arg(long)]
+        max_lifetime: u64,
     },
     /// Start the SSH proxy (internal, spawned automatically)
     #[command(hide = true)]
@@ -1269,6 +1314,49 @@ fn ensure_vm_proxy(runtime_dir: &Path, workspace_root: &Path) -> Result<(), Stri
     start_proxy("vm-proxy", &socket_path, command)
 }
 
+fn ensure_pod_proxy(
+    runtime_dir: &Path,
+    workspace_root: &Path,
+    limits: &pod_proxy::Limits,
+) -> Result<(), String> {
+    let socket_path = runtime_dir.join(POD_PROXY_SOCKET_NAME);
+    let mut command = Command::new(env::current_exe().expect("Could not get executable path"));
+    command
+        .arg("pod-proxy")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--log")
+        .arg(proxy_log_path("pod-proxy.log")?)
+        .arg("--workspace-root")
+        .arg(workspace_root)
+        .arg("--runtime-dir")
+        .arg(runtime_dir)
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string())
+        .arg("--max-count")
+        .arg(limits.max_count.to_string())
+        .arg("--max-hourly")
+        .arg(limits.max_hourly.to_string())
+        .arg("--max-lifetime")
+        .arg(limits.max_lifetime.to_string())
+        .process_group(0);
+    start_proxy("pod-proxy", &socket_path, command)
+}
+
+fn parse_hourly_limit(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|limit| limit.is_finite() && *limit > 0.0)
+        .ok_or_else(|| "expected a positive amount in dollars, such as 5 or 2.50".to_string())
+}
+
+fn parse_pod_lifetime(value: &str) -> Result<u64, String> {
+    vm_proxy::parse_duration(value)
+        .filter(|seconds| (1800..=86_400).contains(seconds))
+        .ok_or_else(|| "expected a duration from 30m through 24h, such as 90m or 8h".to_string())
+}
+
 fn ensure_git_proxy(
     runtime_dir: &Path,
     workspace_root: &Path,
@@ -1636,6 +1724,7 @@ fn run_container(
     portal: Option<&PortalState>,
     explicit_container_name: Option<&str>,
     vm_enabled: bool,
+    pod_limits: Option<&pod_proxy::Limits>,
     volumes: &[String],
     harness_home_specs: &[String],
 ) {
@@ -1680,6 +1769,18 @@ fn run_container(
         }
         if let Err(error) = ensure_vm_proxy(&proxy_runtime_dir, &cwd) {
             eprintln!("Warning: failed to start vm-proxy: {error}");
+        }
+    }
+
+    if let Some(limits) = pod_limits {
+        let problems = pod_proxy::preflight(&home_dir(), &cwd);
+        if !problems.is_empty() {
+            eprintln!("Warning: Runpod pod bridge setup is incomplete:");
+            eprintln!("{}", problems.join("\n"));
+            eprintln!("The sandbox will continue; `pod status` inside it checks again.");
+        }
+        if let Err(error) = ensure_pod_proxy(&proxy_runtime_dir, &cwd, limits) {
+            eprintln!("Warning: failed to start pod-proxy: {error}");
         }
     }
 
@@ -1910,6 +2011,29 @@ fn run_internal_command(command: Option<&Commands>) -> bool {
         }) => {
             vm_proxy::run(socket, log, workspace_root, runtime_dir, *parent_pid);
         }
+        Some(Commands::PodProxy {
+            socket,
+            log,
+            workspace_root,
+            runtime_dir,
+            parent_pid,
+            max_count,
+            max_hourly,
+            max_lifetime,
+        }) => {
+            pod_proxy::run(
+                socket,
+                log,
+                workspace_root,
+                runtime_dir,
+                *parent_pid,
+                pod_proxy::Limits {
+                    max_count: *max_count,
+                    max_hourly: *max_hourly,
+                    max_lifetime: *max_lifetime,
+                },
+            );
+        }
         Some(Commands::SshProxy {
             socket,
             log,
@@ -2127,6 +2251,13 @@ fn main() {
         }
         Some(text.trim().to_string())
     };
+    let pod_limits = cli.pod.then(|| pod_proxy::Limits {
+        max_count: cli.pod_max_count,
+        max_hourly: cli.pod_max_hourly,
+        max_lifetime: cli
+            .pod_max_lifetime
+            .unwrap_or(pod_proxy::DEFAULT_MAX_LIFETIME),
+    });
     if cli.install_service.is_some() {
         if let Err((code, error)) = install_service(&cli) {
             eprintln!("Error: {error}");
@@ -2170,6 +2301,7 @@ fn main() {
             | Commands::GitProxy { .. }
             | Commands::T3Admin { .. }
             | Commands::VmProxy { .. }
+            | Commands::PodProxy { .. }
             | Commands::SshProxy { .. },
         ) => unreachable!("internal commands are dispatched before update checks"),
         Some(Commands::Run { command }) => {
@@ -2187,6 +2319,7 @@ fn main() {
                 None,
                 None,
                 cli.vm,
+                pod_limits.as_ref(),
                 &cli.volumes,
                 &cli.harness_homes,
             );
@@ -2272,6 +2405,7 @@ fn main() {
                 portal.as_ref(),
                 named_container,
                 cli.vm,
+                pod_limits.as_ref(),
                 &cli.volumes,
                 &cli.harness_homes,
             );
@@ -2308,6 +2442,7 @@ fn main() {
                 None,
                 None,
                 cli.vm,
+                pod_limits.as_ref(),
                 &cli.volumes,
                 &cli.harness_homes,
             );

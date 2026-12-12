@@ -127,6 +127,10 @@ RUN chmod +x /usr/local/bin/git-proxy-client /usr/local/bin/git
 COPY config/vm-proxy-client.js /usr/local/bin/vm
 RUN chmod +x /usr/local/bin/vm
 
+# Runpod pod bridge (talks to host-side proxy via Unix socket; enabled with --pod)
+COPY config/pod-proxy-client.js /usr/local/bin/pod
+RUN chmod +x /usr/local/bin/pod
+
 # t3code instance launcher
 COPY config/t3code-register.sh /usr/local/bin/t3code-register
 COPY config/t3code-full-paths.js /usr/local/bin/t3code-full-paths
