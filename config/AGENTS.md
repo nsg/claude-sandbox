@@ -32,6 +32,10 @@
 
 - The `vm` command creates and drives real virtual machines through the host's Incus when the sandbox was launched with `--vm`. Load the `vm` skill before using it.
 
+## Cloud Pods
+
+- The `pod` command rents short-lived GPU and CPU machines on the user's Runpod account when the sandbox was launched with `--pod`. Pods cost money: load the `pod` skill before using it, and delete each pod as soon as you are done with it.
+
 ## The Sandbox
 
 - Every instance runs in its own container, sharing the agent config in `$HOME` while seeing its own project as `/workspace`. Nothing at runtime tells the instances apart.

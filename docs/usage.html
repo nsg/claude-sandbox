@@ -40,6 +40,7 @@
         <li><a href="ssh.html">SSH proxy</a></li>
         <li><a href="git-push.html">Git push bridge</a></li>
         <li><a href="vm.html">Virtual machine bridge</a></li>
+        <li><a href="pod.html">Runpod pod bridge</a></li>
       </ul>
       <p class="nav-group">Project</p>
       <ul>
@@ -81,6 +82,9 @@ claude-sandbox --allow-push
 
 # Allow the agent to create Incus VMs, ephemeral by default (see &quot;Virtual Machine Bridge&quot;)
 claude-sandbox --vm
+
+# Allow the agent to rent short-lived Runpod pods, which costs money (see &quot;Runpod pod bridge&quot;)
+claude-sandbox --pod
 
 # Allow the agent to merge pull requests (see &quot;GitHub CLI Proxy&quot;)
 claude-sandbox --allow-merge

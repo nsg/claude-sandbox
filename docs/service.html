@@ -40,6 +40,7 @@
         <li><a href="ssh.html">SSH proxy</a></li>
         <li><a href="git-push.html">Git push bridge</a></li>
         <li><a href="vm.html">Virtual machine bridge</a></li>
+        <li><a href="pod.html">Runpod pod bridge</a></li>
       </ul>
       <p class="nav-group">Project</p>
       <ul>
@@ -120,7 +121,9 @@ If the network is still down after that, it starts with the local image.</p>
 ports through other environment variables or flags: run the updated command, such as
 the one above, with <code>--install-service</code> from the same directory to regenerate the unit.</p>
 <p>With <code>--vm</code>, stopping the service ends the VM proxy before it can delete its
-virtual machines; they are removed the next time the service starts.</p>
+virtual machines; they are removed the next time the service starts. The same goes
+for pods with <code>--pod</code>, but those also stop on their own when their
+<a href="pod.html#lease">lease</a> ends.</p>
 
         <nav class="pager" aria-label="Pages">
           <a class="prev" href="plan-usage.html"><span>Previous</span>Plan usage</a>

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Runpod pod bridge · claude-sandbox</title>
+  <meta name="description" content="Let an agent rent short-lived GPU and CPU machines on your Runpod account, within limits you set.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <div class="topbar">
+    <a class="brand" href="index.html">claude-sandbox</a>
+    <label class="menu-button" for="menu-toggle">Menu</label>
+    <a class="repo" href="https://github.com/nsg/claude-sandbox">GitHub</a>
+  </div>
+  <div class="layout">
+    <input type="checkbox" id="menu-toggle" class="menu-toggle">
+    <nav class="sidebar" aria-label="Documentation">
+      <a class="brand" href="index.html">claude-sandbox</a>
+      <p class="nav-group">Getting started</p>
+      <ul>
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="usage.html">Command-line usage</a></li>
+        <li><a href="environment.html">Container environment</a></li>
+        <li><a href="skills.html">Skills</a></li>
+      </ul>
+      <p class="nav-group">Running agents</p>
+      <ul>
+        <li><a href="t3code.html">T3 Code</a></li>
+        <li><a href="plan-usage.html">Plan usage</a></li>
+        <li><a href="service.html">Systemd service</a></li>
+        <li><a href="wrap.html">Wrapped sessions</a></li>
+        <li><a href="gui.html">Agent-controlled GUI</a></li>
+      </ul>
+      <p class="nav-group">Host bridges</p>
+      <ul>
+        <li><a href="github.html">GitHub CLI proxy</a></li>
+        <li><a href="ssh.html">SSH proxy</a></li>
+        <li><a href="git-push.html">Git push bridge</a></li>
+        <li><a href="vm.html">Virtual machine bridge</a></li>
+        <li><a href="pod.html" aria-current="page">Runpod pod bridge</a></li>
+      </ul>
+      <p class="nav-group">Project</p>
+      <ul>
+        <li><a href="https://github.com/nsg/claude-sandbox">Source on GitHub</a></li>
+        <li><a href="https://github.com/nsg/claude-sandbox#development">Development</a></li>
+        <li><a href="https://github.com/nsg/claude-sandbox/releases/latest">Latest release</a></li>
+      </ul>
+    </nav>
+    <main id="content">
+      <article>
+        <header>
+          <h1>Runpod pod bridge</h1>
+          <p class="lede">Let an agent rent short-lived GPU and CPU machines on your Runpod account, within limits you set.</p>
+        </header>
+<p>Launch with <code>--pod</code> to let an agent rent containers, which Runpod calls pods,
+on your <a href="https://www.runpod.io">Runpod</a> account through a host-side bridge:</p>
+<pre><code class="language-bash">claude-sandbox --pod
+</code></pre>
+<p><strong>Pods cost money for as long as they exist.</strong> The bridge is therefore much stricter
+than the <a href="vm.html">virtual machine bridge</a>: there are no persistent pods, every pod runs on a
+short lease, and limits on count, cost and lifetime are set on the host where the agent cannot
+change them.</p>
+<p>The agent never receives the Runpod API key. The bridge accepts a small set of commands,
+validates every value and builds each Runpod request itself. It acts only on pods it created,
+whose names start with <code>claude-sandbox-</code>; your other pods are never touched.</p>
+<h2 id="one-time-setup"><a class="anchor" href="#one-time-setup" aria-hidden="true">#</a>One-time setup</h2>
+<ol>
+<li>In the Runpod console, open <a href="https://console.runpod.io/user/credentials">Credentials</a> and create
+an API key with <strong>Restricted</strong> permissions: read and write for pods, read for the catalog, and
+nothing else.</li>
+<li>Store it on the host, readable only by you. Paste the key after the second command, then press
+Enter and Ctrl-D:
+<pre><code class="language-bash">mkdir -p -m 700 ~/.claude-sandbox/runpod
+(umask 077; cat &gt; ~/.claude-sandbox/runpod/api-key)
+</code></pre></li>
+<li>Run <code>pod status</code> in a sandbox launched with <code>--pod</code>. It checks the key and its
+permissions and prints the limits in force.</li>
+</ol>
+<p>Launch from a project directory, not from one that contains <code>~/.claude-sandbox</code>, such as your
+home directory: the bridge refuses to work when the workspace would expose the key. The host needs
+the OpenSSH client. A missing or incomplete setup never stops the sandbox from starting, and a key
+added later is picked up without a relaunch.</p>
+<p>Your Runpod balance is the last line of defence. Keep it small and leave automatic top-up off,
+and no mistake can cost more than what is on the account. Use a personal or team account: Runpod
+does not allow per-pod SSH keys on organization accounts, so pods there never accept a login.</p>
+<h2 id="lease"><a class="anchor" href="#lease" aria-hidden="true">#</a>The lease</h2>
+<p>Each pod has a lease of 10 minutes, counted from when it is ready for logins.</p>
+<ul>
+<li><code>pod ssh</code> and <code>pod cp</code> reset the lease to 10 minutes when they start. A session that
+stays open does not, so a forgotten terminal cannot keep a pod alive.</li>
+<li><code>pod renew NAME --for 45m</code> extends it for longer work, to at most one hour from now each
+time.</li>
+<li>When the lease ends, the pod is deleted with everything on it.</li>
+<li>No lease goes past the pod&#39;s maximum lifetime, 8 hours from creation by default.</li>
+<li>A pod that does not accept logins within 15 minutes of its launch is deleted.</li>
+</ul>
+<p>The lease is also set at Runpod, as the pod&#39;s stop time. If the bridge, the host or its network
+goes down, Runpod itself stops the pod, usually within about 90 seconds of the end of the lease. Pods never
+have a volume, so a stopped pod holds no data and is not billed. It stays listed on the account
+until a bridge deletes it.</p>
+<p>Pods are deleted when the launcher exits. If the bridge is killed before it can do that, the
+next <code>--pod</code> launch on the same host deletes what it left behind. Several sandboxes can use pods
+at the same time; each leaves the others&#39; running pods alone.</p>
+<h2 id="limits"><a class="anchor" href="#limits" aria-hidden="true">#</a>Limits</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>Launch flag</th><th>Default</th><th>Limits</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--pod-max-count N</code></td><td>6</td><td>Pods at once</td></tr>
+<tr><td><code>--pod-max-hourly USD</code></td><td>5</td><td>Dollars per hour for all pods together</td></tr>
+<tr><td><code>--pod-max-lifetime DURATION</code></td><td>8h</td><td>How long a single pod may exist, from <code>30m</code> through <code>24h</code></td></tr>
+</tbody></table>
+</div>
+<p>Count and cost cover every <code>claude-sandbox-</code> pod on the account, including those of other
+sandboxes. They are checked before a pod is created, and again against the rate Runpod reports for
+it. Your own pods do not count. The cost is the compute rate; Runpod also bills the container disk
+of a running pod, about $0.10 per GB per month.</p>
+<h2 id="commands"><a class="anchor" href="#commands" aria-hidden="true">#</a>Commands</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr><th>Command</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>pod help</code></td><td>Show the complete in-container command reference</td></tr>
+<tr><td><code>pod status</code></td><td>Check the setup and print the limits</td></tr>
+<tr><td><code>pod gpus [--all]</code>, <code>pod cpus</code></td><td>List hardware with price and stock</td></tr>
+<tr><td><code>pod launch NAME (--gpu TYPE [--gpu-count N] | --cpu TYPE [--vcpus N]) [--image IMAGE] [--disk GB] [--min-cuda VERSION]</code></td><td>Create a pod and wait until it accepts logins; defaults are the <code>runpod/base</code> image and a 20 GB disk</td></tr>
+<tr><td><code>pod wait NAME</code></td><td>Resume the wait for a launched pod</td></tr>
+<tr><td><code>pod list [--json]</code>, <code>pod info NAME [--json]</code></td><td>Show pods with their cost and the time left</td></tr>
+<tr><td><code>pod ssh NAME [SSH-OPTION...] [COMMAND...]</code></td><td>Log in, run a command, or forward a port with <code>-L</code></td></tr>
+<tr><td><code>pod cp SOURCE... TARGET</code></td><td>Copy files and directories; <code>NAME:PATH</code> is a path in the pod</td></tr>
+<tr><td><code>pod renew NAME [--for DURATION]</code></td><td>Extend the lease</td></tr>
+<tr><td><code>pod delete NAME</code></td><td>Delete a pod and everything on it</td></tr>
+</tbody></table>
+</div>
+<p>Pods run in Runpod&#39;s own data centers (its secure cloud), not on community-hosted machines. The
+<a href="skills.html"><code>/pod</code> skill</a> teaches agents the workflow and to delete pods they are done with.</p>
+<h2 id="logins"><a class="anchor" href="#logins" aria-hidden="true">#</a>How logins work</h2>
+<p>The bridge makes a new SSH key pair for every pod and places it, with a ready SSH configuration, in
+the sandbox&#39;s read-only runtime directory. <code>pod ssh</code> and <code>pod cp</code> run the ordinary
+OpenSSH client in the container with that configuration. The key opens that one pod and is deleted
+with it. The bridge reads the pod&#39;s host key over Runpod&#39;s API, so the first login already
+verifies that it reached the right machine.</p>
+<p>The only open port is SSH. A pod image must run an SSH server on port 22 that accepts the key in
+<code>$PUBLIC_KEY</code>, which Runpod&#39;s own images do. Traffic between the sandbox and a pod uses the
+sandbox&#39;s normal network access, and what an agent copies to a pod leaves your machine.</p>
+<h2 id="logs"><a class="anchor" href="#logs" aria-hidden="true">#</a>Logs</h2>
+<p>Every command, lease end and deletion is logged to
+<code>~/.claude-sandbox/projects/&lt;project&gt;/logs/pod-proxy.log</code>.</p>
+
+        <nav class="pager" aria-label="Pages">
+          <a class="prev" href="vm.html"><span>Previous</span>Virtual machine bridge</a>
+          <span></span>
+        </nav>
+        <p class="edit"><a href="https://github.com/nsg/claude-sandbox/edit/master/docs/pod.html">Edit this page on GitHub</a></p>
+      </article>
+      <nav class="toc" aria-label="On this page">
+        <p>On this page</p>
+        <ul>
+          <li><a href="#one-time-setup">One-time setup</a></li>
+          <li><a href="#lease">The lease</a></li>
+          <li><a href="#limits">Limits</a></li>
+          <li><a href="#commands">Commands</a></li>
+          <li><a href="#logins">How logins work</a></li>
+          <li><a href="#logs">Logs</a></li>
+        </ul>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>
