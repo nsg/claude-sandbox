@@ -16,6 +16,8 @@ const SOCKET_PATH = RUNTIME_DIR + "/pod-proxy.sock";
 const SSH = "/usr/bin/ssh";
 const SCP = "/usr/bin/scp";
 const POD_PATH = /^([a-z][a-z0-9-]{0,31}):/;
+// scp takes anything with a colon before the first slash as a remote path.
+const REMOTE_PATH = /^[^/]*:/;
 
 function fail(message) {
   process.stderr.write("pod: " + message + "\n");
@@ -90,9 +92,9 @@ async function connect(name) {
 
 function run(program, args, name) {
   const child = spawn(program, args, { stdio: "inherit" });
-  // The terminal sends ^C to the child as well; it decides what that means.
-  process.on("SIGINT", () => {});
-  for (const signal of ["SIGTERM", "SIGHUP"]) {
+  // Wait for the child to end on these, and pass them on in case they were
+  // sent to this process alone.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));
   }
   child.on("error", (error) => fail("could not run " + program + ": " + error.message));
@@ -122,7 +124,9 @@ async function ssh(args) {
 async function cp(args) {
   const paths = args.filter((arg) => arg !== "-r");
   const pods = [...new Set(paths.map((path) => (path.match(POD_PATH) || [])[1]).filter(Boolean))];
-  if (paths.length < 2 || pods.length !== 1 || paths.some((path) => path.startsWith("-"))) {
+  const invalid = (path) =>
+    path.startsWith("-") || (REMOTE_PATH.test(path) && !POD_PATH.test(path));
+  if (paths.length < 2 || pods.length !== 1 || paths.some(invalid)) {
     fail(
       "usage: pod cp SOURCE... TARGET, where one side is NAME:PATH in a single pod\n" +
         "(directories are copied whole; write a local path with a colon as ./PATH)",
