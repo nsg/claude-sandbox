@@ -227,7 +227,7 @@ enum Reap {
     Delete,
 }
 
-struct RequestSlot(Arc<AtomicUsize>);
+pub(crate) struct RequestSlot(pub(crate) Arc<AtomicUsize>);
 
 struct PipeStart {
     name: String,
@@ -2496,26 +2496,28 @@ fn parse_idle(value: &str, flag: &str, maximum: u64) -> Result<u64, String> {
             format_duration(maximum)
         )
     };
-    if value.is_empty() || !value.is_ascii() {
-        return Err(error());
-    }
-    let (digits, unit) = value.split_at(value.len() - 1);
-    let scale = match unit {
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        _ => return Err(error()),
-    };
-    if digits.is_empty() || digits.len() > 6 || digits.starts_with('0') {
-        return Err(error());
-    }
-    digits
-        .parse::<u64>()
-        .ok()
-        .filter(|_| digits.bytes().all(|byte| byte.is_ascii_digit()))
-        .map(|count| count * scale)
+    parse_duration(value)
         .filter(|seconds| (MIN_IDLE..=maximum).contains(seconds))
         .ok_or_else(error)
+}
+
+/// Seconds in a duration written as a whole number of m, h or d.
+pub(crate) fn parse_duration(value: &str) -> Option<u64> {
+    let scale = match value.chars().last()? {
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return None,
+    };
+    let digits = &value[..value.len() - 1];
+    if digits.is_empty()
+        || digits.len() > 6
+        || digits.starts_with('0')
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<u64>().ok().map(|count| count * scale)
 }
 
 fn format_duration(seconds: u64) -> String {
@@ -2527,7 +2529,7 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -2626,7 +2628,7 @@ fn parse_pipe(args: &[String]) -> Result<VmCommand, String> {
     })
 }
 
-fn required_value<'a>(
+pub(crate) fn required_value<'a>(
     args: &'a [String],
     index: &mut usize,
     flag: &str,
@@ -2651,7 +2653,7 @@ fn valid_name(value: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
-fn validate_name(value: &str) -> Result<(), String> {
+pub(crate) fn validate_name(value: &str) -> Result<(), String> {
     valid_name(value).then_some(()).ok_or_else(|| {
         format!(
             "invalid name '{value}': use a lowercase letter followed by lowercase letters, digits, or hyphens (maximum 32 characters)"
@@ -2915,7 +2917,7 @@ fn make_metadata_tarball(runtime_dir: &Path) -> Result<PathBuf, String> {
     Err("could not allocate a private image metadata file".to_string())
 }
 
-fn find_executable(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path).find_map(|directory| {
         let candidate = directory.join(name);
@@ -3269,15 +3271,15 @@ fn visible_projects(projects: &Value) -> Option<Vec<&str>> {
         .collect()
 }
 
-fn one_line(value: &str) -> String {
+pub(crate) fn one_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn escape_log(value: &str) -> String {
+pub(crate) fn escape_log(value: &str) -> String {
     value.chars().flat_map(char::escape_default).collect()
 }
 
-fn truncate_log(value: String) -> String {
+pub(crate) fn truncate_log(value: String) -> String {
     const LIMIT: usize = 512;
     const MARKER: &str = "…[truncated]";
     if value.chars().count() <= LIMIT {
@@ -3290,7 +3292,7 @@ fn truncate_log(value: String) -> String {
         .collect()
 }
 
-fn reserve_connection(count: &AtomicUsize, maximum: usize) -> bool {
+pub(crate) fn reserve_connection(count: &AtomicUsize, maximum: usize) -> bool {
     let mut current = count.load(Ordering::Acquire);
     loop {
         if current >= maximum {
@@ -3317,7 +3319,7 @@ fn shutdown_connections(connections: &Mutex<HashMap<u64, RelayConnection>>) {
     }
 }
 
-fn canonicalize_for_comparison(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_for_comparison(path: &Path) -> PathBuf {
     if let Ok(path) = fs::canonicalize(path) {
         return path;
     }
@@ -3339,7 +3341,7 @@ fn canonicalize_for_comparison(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn paths_overlap(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 

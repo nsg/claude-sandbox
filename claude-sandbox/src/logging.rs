@@ -7,7 +7,11 @@ pub fn timestamp() -> String {
     let dur = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = dur.as_secs();
+    format_timestamp(dur.as_secs())
+}
+
+/// Unix seconds as an RFC 3339 UTC timestamp.
+pub fn format_timestamp(secs: u64) -> String {
     let days = secs / 86400;
     let time_secs = secs % 86400;
     let h = time_secs / 3600;
