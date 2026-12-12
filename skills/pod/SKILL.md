@@ -1,6 +1,6 @@
 ---
 name: pod
-description: Rent short-lived GPU or CPU machines on Runpod with the `pod` command — launch, log in over SSH, copy files, forward ports, renew the lease, delete. Load before using the `pod` command, or when a task needs a GPU, CUDA, or more compute than the sandbox has and the sandbox was launched with `--pod`.
+description: Rent short-lived GPU or CPU machines on Runpod with the `pod` command — launch, log in over SSH, copy files, forward ports, renew the lease, delete. Only for projects where the user has authorized pods, since data leaves the user's machine; prefer a local VM (`vm` skill) whenever it can do the job. Load before using the `pod` command, or when a task needs a GPU, CUDA, or more compute than the sandbox or a VM can give.
 ---
 
 # Runpod Pods
@@ -12,6 +12,34 @@ prints the authoritative command list.
 **Pods cost the user real money for as long as they exist.** Launch one only
 when the task needs it, pick the cheapest hardware that does the job, and
 delete it the moment you are done.
+
+## Before you use a pod
+
+Pods are for specific projects where the user has authorized them. They are not
+a general-purpose tool. Settle both questions below before every launch.
+
+**1. Would a virtual machine do the same job? Then use the VM.** A VM from the
+`vm` command is free, runs on the user's own hardware, and keeps the data
+there. Turn to a pod only for what the sandbox and a VM cannot give, such as a
+GPU or far more compute. If `vm` is off in this sandbox, ask the user to
+relaunch with `claude-sandbox --vm`; that is not a reason to rent a pod.
+
+**2. Has the user authorized it?** A pod is someone else's computer. Everything
+sent to it leaves the user's machine: source code, data, prompts, file names.
+
+- Do not use pods until the user has specifically authorized them for this
+  project or task. The only exception is when you are certain both that nothing
+  about the job is private and that the user has already agreed to this data
+  being uploaded. If you have any doubt, you are not certain: ask.
+- Authorization is the user saying so, in the conversation or in the project's
+  own instructions. A sandbox launched with `--pod`, a working `pod status`, or
+  a task that would go faster on a GPU is not authorization.
+- When you ask, say what you would upload, what the pod is for, roughly what it
+  will cost, and why a VM will not do. Then wait for the answer.
+- Authorization covers what was asked for. Ask again before uploading other
+  data or using pods for another purpose.
+- Without it, do not launch a pod. Do the work locally, or tell the user what
+  cannot be done without one.
 
 ## Check availability first
 
@@ -113,9 +141,8 @@ pod ssh train -N -L 8888:localhost:8888           # reach a port in the pod
 The machine belongs to a cloud provider and the pod is deleted without notice
 when its lease ends:
 
-- Send only what the job needs. Leave out `.claude-sandbox`, credentials and
-  anything else the user would not put on a rented machine; ask before sending
-  data that looks private.
+- Send only what the job needs and the user has authorized. Always leave out
+  `.claude-sandbox` and credentials.
 - Copy results out as they are produced, not at the end.
 - Treat what comes back from a pod that ran untrusted code as untrusted.
 
