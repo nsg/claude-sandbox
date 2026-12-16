@@ -139,22 +139,25 @@ When multiple unrelated commits are needed, use the Task tool to spawn subagents
 
 **Never push unless the user explicitly asks.** Commit locally and stop there.
 
-### Require SSH
+### Remote protocol
 
-Use the SSH protocol for every push. Never push through an `http://` or
-`https://` remote.
+Keep whatever protocol the repository already uses. Never switch a remote
+between SSH and HTTPS on your own initiative.
 
-Before pushing:
+- **Remote already configured**: check `git remote get-url --push origin`.
+  An SSH URL (`git@host:owner/repository.git`,
+  `ssh://git@host/owner/repository.git`) stays SSH, and an `https://` URL
+  stays HTTPS.
+- **Remote given by the user**: use it exactly as given, SSH or HTTPS.
+- **New repository with no remote yet**: check whether the Git host
+  accepts connections on port 22, e.g.
+  `timeout 5 bash -c '</dev/tcp/github.com/22' && echo open`. If the port
+  is open, set up the SSH URL. If it is closed or the check times out,
+  use HTTPS. Either way, follow the user if they ask for the other
+  protocol.
 
-1. Run `git remote get-url --push origin` and verify that it is an SSH URL,
-   such as `git@github.com:owner/repository.git` or
-   `ssh://git@host/owner/repository.git`.
-2. If the push URL uses HTTP(S), replace it with the repository's corresponding
-   SSH URL using `git remote set-url --push origin <ssh-url>`. Do not embed
-   credentials or tokens in a remote URL.
-3. Run `git remote get-url --push origin` again and proceed only after it shows
-   an SSH URL. If the correct SSH URL cannot be determined unambiguously, stop
-   and ask the user instead of pushing over HTTPS.
+Never embed credentials or tokens in a remote URL, and never push through
+plain `http://`.
 
 When asked, note how the sandbox bridges pushes to the host:
 
