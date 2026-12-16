@@ -159,6 +159,39 @@ between SSH and HTTPS on your own initiative.
 Never embed credentials or tokens in a remote URL, and never push through
 plain `http://`.
 
+### HTTPS credentials from the vault
+
+When the remote is HTTPS, check the user's Vaultwarden (Bitwarden) vault
+for credentials for that remote before any operation that authenticates
+against it (push, or fetch, pull and clone of a private repository). This
+only applies when `/workspace/.claude-sandbox/vaultwarden/secrets` exists.
+Load the `vaultwarden` skill first and follow its rules for handling secret
+values.
+
+1. Run `vw sync`, then look for a login item whose URI matches the remote:
+   `vw list items --search <host> | jq '.[] | {id, name, uris: [.login.uris[]?.uri]}'`.
+   Prefer an item whose URI matches the repository path over one that
+   matches only the host. If several items match equally, ask the user
+   which one to use.
+2. **Credentials found**: bypass the git wrapper and the host bridge. Run
+   the real binary, `/usr/bin/git`, against the HTTPS endpoint and feed it
+   the credentials through environment variables and an inline credential
+   helper, so the secret never reaches a command-line argument, the remote
+   URL or the repository config:
+   ```bash
+   vw=~/.agents/skills/vaultwarden/vw
+   GIT_USERNAME=$($vw get username <id>) GIT_PASSWORD=$($vw get password <id>) \
+     /usr/bin/git -c credential.helper= \
+     -c 'credential.helper=!f() { test "$1" = get && printf "username=%s\npassword=%s\n" "$GIT_USERNAME" "$GIT_PASSWORD"; }; f' \
+     push
+   ```
+   The empty `credential.helper=` clears any helper configured in the
+   repository first. Because this runs the real git, any form of the
+   command works, not just plain `git push`.
+3. **No credentials found**, or no vault configured: use `git` (the
+   wrapper) as normal, so the push goes through the host bridge and its
+   approval system with the host's Git credentials.
+
 When asked, note how the sandbox bridges pushes to the host:
 
 - Only the exact commands `git push` and `git push --tags` are bridged to the
